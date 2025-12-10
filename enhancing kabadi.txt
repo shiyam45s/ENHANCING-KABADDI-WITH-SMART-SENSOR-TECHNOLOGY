@@ -1,0 +1,531 @@
+#define BLYNK_TEMPLATE_ID "TMPL3de509t4r"
+#define BLYNK_TEMPLATE_NAME "test"
+#define BLYNK_AUTH_TOKEN "R9woiHYFWJs2_d4Y1Uom69oXuOjnGyzZ"
+
+#include <Wire.h>
+#include <LiquidCrystal_PCF8574.h>
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <WidgetTerminal.h>
+
+// ====== Blynk Credentials ======
+char auth[] = BLYNK_AUTH_TOKEN;
+char ssid[] = "project";
+char pass[] = "12345678";
+
+// ====== LCD Setup ======
+LiquidCrystal_PCF8574 lcd(0x27);   // I2C LCD (change to 0x3F if needed)
+
+// ====== Terminal Widget (V6) ======
+WidgetTerminal terminal(V6);
+
+// ====== Inputs (ESP32) ======
+#define LDR1 14
+#define LDR2 27
+#define LDR3 26
+#define LDR4 25
+#define LDR5 33
+
+// ====== Ultrasonic (HC-SR04) ======
+#define ULTRA_A_TRIG 5
+#define ULTRA_A_ECHO 23
+#define ULTRA_B_TRIG 18
+#define ULTRA_B_ECHO 19
+
+const unsigned int OUT_DISTANCE_CM = 50; 
+uint8_t ULTRA_SAMPLES = 4; // averaged samples for distance reading
+
+// ====== Buzzer ======
+#define BUZZER_PIN 4
+
+// ====== Game Settings ======
+const unsigned long GAME_DURATION    = 120000;  
+const unsigned long CROSS_LIMIT_MS   = 10000;   
+const unsigned long ATTACK_WINDOW_MS = 10000;   
+const int WIN_POINTS                 = 10;
+
+// ====== Scores ======
+int scoreA = 0, scoreB = 0;
+bool gameOver = false;
+
+// ====== State ======
+enum Team { TEAM_A, TEAM_B };
+enum RaidPhase { PHASE_CROSS, PHASE_ATTACK };
+
+Team currentRider = TEAM_A;
+RaidPhase raidPhase = PHASE_CROSS;
+
+unsigned long matchStart = 0;
+unsigned long phaseStart = 0;
+unsigned long lastDisplay = 0;
+
+bool prevTouchA = false;
+bool prevTouchB = false;
+bool prevCenter = false;
+int  touchCount = 0;
+
+unsigned long lastEventTime = 0;
+const unsigned long debounceDelay = 200;
+
+// New per-LDR previous states to avoid multiple triggers
+bool prevLDR1 = false;
+bool prevLDR2 = false;
+bool prevLDR3 = false;
+bool prevLDR4 = false;
+bool prevLDR5 = false;
+
+// ====== Forward Declarations ======
+void startRaid(Team t, unsigned long now);
+void switchRaid(unsigned long now, const char* reasonMsg);
+void beginPhase(RaidPhase p, unsigned long now);
+void addPoints(Team t, int pts);
+void updateLCD();
+void showMessage(const String& msg, uint16_t ms = 800);
+void endGame();
+
+// Buzzer helpers
+void buzzOnce(uint16_t ms);
+void buzzPatternSwitch();
+void buzzPatternTimeout();
+
+// Ultrasonic helpers
+float readDistanceCmOnce(uint8_t trigPin, uint8_t echoPin, unsigned long echoTimeoutUs = 30000UL);
+float readDistanceCmAveraged(uint8_t trigPin, uint8_t echoPin, uint8_t samples);
+bool ultrasonicOutDetectedForDefender(Team defender);
+
+// ====== Setup ======
+void setup() {
+  Serial.begin(115200);
+
+  lcd.begin(16, 2);
+  lcd.setBacklight(255);
+  lcd.clear();
+  lcd.print("Connecting WiFi...");
+
+  Blynk.begin(auth, ssid, pass);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  lcd.clear();
+  lcd.print("Kabaddi Scoreboard");
+  delay(1000);
+  lcd.clear();
+
+  pinMode(LDR1, INPUT);
+  pinMode(LDR2, INPUT);
+  pinMode(LDR3, INPUT);
+  pinMode(LDR4, INPUT);
+  pinMode(LDR5, INPUT);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  pinMode(ULTRA_A_TRIG, OUTPUT);
+  pinMode(ULTRA_A_ECHO, INPUT);
+  pinMode(ULTRA_B_TRIG, OUTPUT);
+  pinMode(ULTRA_B_ECHO, INPUT);
+
+  digitalWrite(ULTRA_A_TRIG, LOW);
+  digitalWrite(ULTRA_B_TRIG, LOW);
+
+  matchStart = millis();
+  terminal.println("=== Kabaddi Match Started ===");
+  terminal.flush();
+
+  startRaid(TEAM_A, matchStart);
+  beginPhase(PHASE_CROSS, matchStart);
+  updateLCD();
+}
+
+// ====== Main Loop ======
+void loop() {
+  Blynk.run();  
+  if (gameOver) return;
+
+  unsigned long now = millis();
+
+  if ((now - matchStart) >= GAME_DURATION || scoreA >= WIN_POINTS || scoreB >= WIN_POINTS) {
+    endGame();
+    return;
+  }
+
+  bool sA1 = digitalRead(LDR1); // sensor value: HIGH (1) when no beam break depending on wiring
+  bool sA2 = digitalRead(LDR2);
+  bool sB1 = digitalRead(LDR3);
+  bool sB2 = digitalRead(LDR4);
+  bool sC  = digitalRead(LDR5);
+
+  // Normalize: treat LOW (0) as "detected" if sensors are active-low (your original code used !sC etc.)
+  bool detectLDR1 = (!sA1);
+  bool detectLDR2 = (!sA2);
+  bool detectLDR3 = (!sB1);
+  bool detectLDR4 = (!sB2);
+  bool detectLDR5 = (!sC);
+
+  // ===== LDR rules implemented =====
+  // LDR1: if triggered -> OUT for current rider; point to defender (opponent)
+  if (detectLDR1 && !prevLDR1 && (now - lastEventTime > debounceDelay)) {
+    prevLDR1 = true;
+    lastEventTime = now;
+    // read ultrasonic distance mapped to LDR1 (ULTRA_A)
+    float d = readDistanceCmAveraged(ULTRA_A_TRIG, ULTRA_A_ECHO, ULTRA_SAMPLES);
+    Serial.print("LDR1 triggered, ULTRA_A avg: "); Serial.println(d);
+    Blynk.virtualWrite(V8, (d > 0) ? d : -1);
+    String lcdMsg;
+    if (d > 0) {
+      lcdMsg = String("LDR1 Dist: ") + String((int)d) + "cm";
+      showMessage(lcdMsg, 600);
+    } else {
+      showMessage("LDR1 Detected (no echo)", 700);
+    }
+
+    buzzOnce(120);
+    if (currentRider == TEAM_B) {
+      addPoints(TEAM_A, 1);
+      showMessage("B OUT (LDR1) +1 A", 900);
+    } else { // currentRider == TEAM_A
+      addPoints(TEAM_B, 1);
+      showMessage("A OUT (LDR1) +1 B", 900);
+    }
+    switchRaid(now, "Next Raid");
+  } else if (!detectLDR1) {
+    prevLDR1 = false;
+  }
+
+  // LDR2: same behavior as LDR1 but measure using ULTRA_B
+  if (detectLDR2 && !prevLDR2 && (now - lastEventTime > debounceDelay)) {
+    prevLDR2 = true;
+    lastEventTime = now;
+    // read ultrasonic distance mapped to LDR2 (ULTRA_B)
+    float d = readDistanceCmAveraged(ULTRA_B_TRIG, ULTRA_B_ECHO, ULTRA_SAMPLES);
+    Serial.print("LDR2 triggered, ULTRA_B avg: "); Serial.println(d);
+    Blynk.virtualWrite(V9, (d > 0) ? d : -1);
+    if (d > 0) {
+      String lcdMsg = String("LDR2 Dist: ") + String((int)d) + "cm";
+      showMessage(lcdMsg, 600);
+    } else {
+      showMessage("LDR2 Detected (no echo)", 700);
+    }
+
+    buzzOnce(120);
+    if (currentRider == TEAM_B) {
+      addPoints(TEAM_A, 1);
+      showMessage("B OUT (LDR2) +1 A", 900);
+    } else {
+      addPoints(TEAM_B, 1);
+      showMessage("A OUT (LDR2) +1 B", 900);
+    }
+    switchRaid(now, "Next Raid");
+  } else if (!detectLDR2) {
+    prevLDR2 = false;
+  }
+
+  // LDR3: Team A end line — if Team B rider triggers LDR3 => Team A gets a point
+  if (detectLDR3 && !prevLDR3 && (now - lastEventTime > debounceDelay)) {
+    prevLDR3 = true;
+    lastEventTime = now;
+    buzzOnce(150);
+    if (currentRider == TEAM_B) {
+      addPoints(TEAM_A, 1);
+      showMessage("B OUT (Endline A) +1 A", 1000);
+      switchRaid(now, "Next Raid");
+    } else {
+      addPoints(TEAM_B, 1);
+      showMessage("A OUT (Endline A) +1 B", 1000);
+      switchRaid(now, "Next Raid");
+    }
+  } else if (!detectLDR3) {
+    prevLDR3 = false;
+  }
+
+  // LDR5: Team B end line AND center-cross detection
+  if (detectLDR5 && !prevLDR5 && (now - lastEventTime > debounceDelay)) {
+    prevLDR5 = true;
+    lastEventTime = now;
+    // Count as center crossing
+    if (raidPhase == PHASE_CROSS) {
+      buzzPatternSwitch();
+      showMessage("Center Crossed (LDR5)!", 700);
+      beginPhase(PHASE_ATTACK, now);
+      touchCount = 0;
+    } else {
+      // Also check for endline condition: if TEAM_A rider triggered LDR5 (Team B endline), award point to Team B
+      if (currentRider == TEAM_A) {
+        addPoints(TEAM_B, 1);
+        buzzOnce(150);
+        showMessage("A OUT (Endline B) +1 B", 1000);
+        switchRaid(now, "Next Raid");
+      } else {
+        addPoints(TEAM_A, 1);
+        buzzOnce(150);
+        showMessage("B OUT (Endline B) +1 A", 1000);
+        switchRaid(now, "Next Raid");
+      }
+    }
+  } else if (!detectLDR5) {
+    prevLDR5 = false;
+  }
+
+  // keep previous touch logic for other touch sensors (LDR3/LDR4 previously used for touches)
+  bool detectCenter = detectLDR5; // center crossing now explicitly from LDR5 (keeps previous semantics)
+  bool touchOnA = (detectLDR1 || detectLDR2); // treat LDR1/LDR2 as attacker touches for B's defenders when B raids
+  bool touchOnB = (detectLDR3 || detectLDR4); // treat LDR3/LDR4 as attacker touches for A's defenders when A raids
+
+  // For compatibility with your old attack-touch detection: handle touches during ATTACK phase
+  unsigned long phaseElapsed = now - phaseStart;
+
+  if (raidPhase == PHASE_CROSS) {
+    if (phaseElapsed >= CROSS_LIMIT_MS) {
+      if (currentRider == TEAM_A) {
+        addPoints(TEAM_B, 1);
+        showMessage("No Cross: +1 B", 900);
+      } else {
+        addPoints(TEAM_A, 1);
+        showMessage("No Cross: +1 A", 900);
+      }
+      buzzPatternTimeout();
+      switchRaid(now, "Next Raid");
+    }
+  } else { // PHASE_ATTACK
+    // Attacker touches detection using per-LDR flags with correct prevTouch handling
+    if (currentRider == TEAM_A) {
+      // Attacker is A; touching B-side sensors indicates touches on defenders
+      if (detectLDR3 && !prevTouchB && (now - lastEventTime > debounceDelay)) {
+        prevTouchB = true;
+        lastEventTime = now;
+        touchCount++;
+        buzzOnce(100);
+        showMessage("Touch +1!", 600);
+      } else if (!detectLDR3) prevTouchB = false;
+
+      if (detectLDR4 && !prevTouchB && (now - lastEventTime > debounceDelay)) {
+        prevTouchB = true;
+        lastEventTime = now;
+        touchCount++;
+        buzzOnce(100);
+        showMessage("Touch +1!", 600);
+      } else if (!detectLDR4) {
+        // leave prevTouchB as is if other sensor still active
+      }
+    } else { // currentRider == TEAM_B
+      if (detectLDR1 && !prevTouchA && (now - lastEventTime > debounceDelay)) {
+        prevTouchA = true;
+        lastEventTime = now;
+        touchCount++;
+        buzzOnce(100);
+        showMessage("Touch +1!", 600);
+      } else if (!detectLDR1) prevTouchA = false;
+
+      if (detectLDR2 && !prevTouchA && (now - lastEventTime > debounceDelay)) {
+        prevTouchA = true;
+        lastEventTime = now;
+        touchCount++;
+        buzzOnce(100);
+        showMessage("Touch +1!", 600);
+      } else if (!detectLDR2) prevTouchA = false;
+    }
+
+    // Attack timeout handling (same as before) but also check ultrasonic for OUT near defender
+    if (phaseElapsed >= ATTACK_WINDOW_MS) {
+      Team defender = (currentRider == TEAM_A) ? TEAM_B : TEAM_A;
+      bool outDetected = ultrasonicOutDetectedForDefender(defender);
+
+      if (outDetected) {
+        addPoints(defender, 1);
+        buzzPatternTimeout();
+        if (currentRider == TEAM_A) showMessage("A OUT (<50cm): +1 B", 1000);
+        else showMessage("B OUT (<50cm): +1 A", 1000);
+        switchRaid(now, "Next Raid");
+      } else {
+        if (touchCount > 0) {
+          addPoints(currentRider, touchCount);
+          String msg = "Raid +";
+          msg += touchCount;
+          msg += " pts";
+          showMessage(msg, 900);
+        } else showMessage("Raid Over +0", 800);
+        switchRaid(now, "Next Raid");
+      }
+    }
+  }
+
+  if (now - lastDisplay >= 250) {
+    updateLCD();
+    lastDisplay = now;
+  }
+}
+
+// ====== Functions ======
+void startRaid(Team t, unsigned long now) {
+  currentRider = t;
+  touchCount = 0;
+  prevTouchA = prevTouchB = false;
+  String msg = String("Raid Start: Team ") + (t == TEAM_A ? "A" : "B");
+  showMessage(msg, 800);
+}
+
+void beginPhase(RaidPhase p, unsigned long now) {
+  raidPhase = p;
+  phaseStart = now;
+}
+
+void switchRaid(unsigned long now, const char* reasonMsg) {
+  currentRider = (currentRider == TEAM_A) ? TEAM_B : TEAM_A;
+  touchCount = 0;
+  prevTouchA = prevTouchB = false;
+  buzzPatternSwitch();
+  showMessage(reasonMsg ? reasonMsg : "Next Raid", 700);
+  beginPhase(PHASE_CROSS, now);
+}
+
+void addPoints(Team t, int pts) {
+  if (t == TEAM_A) scoreA += pts;
+  else scoreB += pts;
+}
+
+// ===== Buzzer Patterns =====
+void buzzOnce(uint16_t ms) {
+  digitalWrite(BUZZER_PIN, HIGH);
+  delay(ms);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void buzzPatternSwitch() {
+  buzzOnce(120); delay(120); buzzOnce(120);
+}
+
+void buzzPatternTimeout() {
+  buzzOnce(300); delay(120); buzzOnce(150);
+}
+
+// ===== LCD + Blynk Update =====
+void printTwoDigits(uint16_t v) {
+  if (v < 10) lcd.print('0');
+  lcd.print(v);
+}
+
+void updateLCD() {
+  unsigned long now = millis();
+  unsigned long remaining = (GAME_DURATION > (now - matchStart)) ?
+                            (GAME_DURATION - (now - matchStart)) / 1000 : 0;
+  unsigned int mm = remaining / 60;
+  unsigned int ss = remaining % 60;
+
+  unsigned long phaseElapsed = now - phaseStart;
+  unsigned long phaseLeft = 0;
+  char phaseChar = (raidPhase == PHASE_CROSS) ? 'C' : 'A';
+  if (raidPhase == PHASE_CROSS)
+    phaseLeft = (phaseElapsed >= CROSS_LIMIT_MS) ? 0 : (CROSS_LIMIT_MS - phaseElapsed) / 1000;
+  else
+    phaseLeft = (phaseElapsed >= ATTACK_WINDOW_MS) ? 0 : (ATTACK_WINDOW_MS - phaseElapsed) / 1000;
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("R:");
+  lcd.print(currentRider == TEAM_A ? "A " : "B ");
+  lcd.print("A:");
+  lcd.print(scoreA);
+  lcd.print(" B:");
+  lcd.print(scoreB);
+
+  lcd.setCursor(0, 1);
+  lcd.print("T");
+  printTwoDigits(mm);
+  lcd.print(":");
+  printTwoDigits(ss);
+  lcd.print(" R:");
+  printTwoDigits((uint16_t)phaseLeft);
+  lcd.print(phaseChar);
+
+  // Blynk dashboard update
+  Blynk.virtualWrite(V0, scoreA);
+  Blynk.virtualWrite(V1, scoreB);
+  Blynk.virtualWrite(V2, (currentRider == TEAM_A) ? "Team A" : "Team B");
+  Blynk.virtualWrite(V3, (raidPhase == PHASE_CROSS) ? "Cross" : "Attack");
+  Blynk.virtualWrite(V4, remaining);
+  Blynk.virtualWrite(V5, phaseLeft);
+}
+
+// ===== Show LCD + Blynk + Terminal =====
+void showMessage(const String& msg, uint16_t ms) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(msg);
+
+  // Send to Blynk Label + Terminal
+  Blynk.virtualWrite(V6, msg);
+  terminal.print("[");
+  terminal.print((millis() - matchStart) / 1000);
+  terminal.print("s] ");
+  terminal.println(msg);
+  terminal.flush();
+
+  delay(ms);
+  updateLCD();
+}
+
+void endGame() {
+  gameOver = true;
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("== GAME OVER ==");
+  lcd.setCursor(0, 1);
+  if (scoreA > scoreB) lcd.print("Winner: TEAM A");
+  else if (scoreB > scoreA) lcd.print("Winner: TEAM B");
+  else lcd.print("Match Draw!");
+  buzzOnce(400); delay(150); buzzOnce(400);
+
+  Blynk.virtualWrite(V6, "Game Over");
+  terminal.println("=== GAME OVER ===");
+  terminal.printf("Final Score A:%d  B:%d\n", scoreA, scoreB);
+  terminal.flush();
+  Serial.printf("Final Score A:%d B:%d\n", scoreA, scoreB);
+}
+
+// ===== Ultrasonic Helpers =====
+float readDistanceCmOnce(uint8_t trigPin, uint8_t echoPin, unsigned long echoTimeoutUs) {
+  digitalWrite(trigPin, LOW); delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH); delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  unsigned long duration = pulseIn(echoPin, HIGH, echoTimeoutUs);
+  if (duration == 0) return -1.0f;
+  return duration / 58.2f;
+}
+
+float readDistanceCmAveraged(uint8_t trigPin, uint8_t echoPin, uint8_t samples) {
+  float sum = 0.0f; uint8_t valid = 0;
+  for (uint8_t i = 0; i < samples; i++) {
+    float d = readDistanceCmOnce(trigPin, echoPin);
+    if (d > 0) { sum += d; valid++; }
+    delay(30);
+  }
+  if (valid == 0) return -1.0f;
+  return sum / valid;
+}
+
+bool ultrasonicOutDetectedForDefender(Team defender) {
+  uint8_t trigPin = (defender == TEAM_A) ? ULTRA_A_TRIG : ULTRA_B_TRIG;
+  uint8_t echoPin = (defender == TEAM_A) ? ULTRA_A_ECHO : ULTRA_B_ECHO;
+  float d = readDistanceCmAveraged(trigPin, echoPin, ULTRA_SAMPLES);
+  Serial.print("Ultrasonic (def "); Serial.print(defender == TEAM_A ? 'A' : 'B');
+  Serial.print(") avg cm: "); Serial.println(d);
+  return (d > 0 && d < OUT_DISTANCE_CM);
+}
+
+// ===== Blynk Button (Reset Game) =====
+BLYNK_WRITE(V7) {
+  int value = param.asInt();
+  if (value == 1) {
+    terminal.clear();
+    terminal.println("=== NEW GAME STARTED ===");
+    terminal.flush();
+    scoreA = scoreB = 0;
+    gameOver = false;
+    matchStart = millis();
+    startRaid(TEAM_A, matchStart);
+    beginPhase(PHASE_CROSS, matchStart);
+    showMessage("New Game Started", 1000);
+  }
+}
